@@ -1,0 +1,333 @@
+# YouTube Auto Automation Repo — Full 100% Upload Pipeline
+
+This document contains a ready-to-use repository layout and all files needed to run a **fully automated YouTube upload pipeline** using GitHub Actions + YouTube Data API v3. All files are included below — **copy them into a new GitHub repo** (or download) and follow the README instructions.
+
+---
+
+## File list (included)
+
+* README.md
+* create_token.py
+* upload_video.py
+* make_video.py
+* generate_metadata.py
+* requirements.txt
+* .gitignore
+* .github/workflows/upload-schedule.yml
+
+---
+
+## README.md
+
+```markdown
+# YouTube Auto Upload Repo
+
+Automates creating and uploading videos to YouTube using the YouTube Data API v3 and GitHub Actions. This repo contains scripts to:
+
+- Create `token.json` (one-time auth)
+- Assemble MP4 from images + audio using ffmpeg (`make_video.py`)
+- Upload videos using `upload_video.py` (resumable uploads)
+- Generate metadata (`generate_metadata.py`)
+- Schedule automated uploads via GitHub Actions
+
+## Quick Start (one-time)
+1. Create a Google Cloud project and enable **YouTube Data API v3**.
+2. Create OAuth 2.0 credentials (Application type: **Desktop app**) and download `client_secrets.json`.
+3. Clone this repo locally.
+4. Install Python dependencies: `pip install -r requirements.txt`.
+5. Run `python create_token.py` locally to create `token.json` (it will open a browser to authorize your account).
+6. Add the contents of `client_secrets.json` and `token.json` to your GitHub repo Secrets as `CLIENT_SECRETS_JSON` and `TOKEN_JSON`.
+7. Push repo to GitHub. Ensure `videos/` folder exists in repo or modify the workflow to generate videos.
+8. Enable GitHub Actions and let the scheduled workflow run.
+
+## How to run locally (test)
+- Build a test video: put `scene1.png..scene6.png` and `voice.mp3` in `work/inputs/` and run:
+  `python make_video.py --images work/inputs/scene%01d.png --audio work/inputs/voice.mp3 --out work/videos/test1.mp4`
+- Upload manually:
+  `python upload_video.py --video work/videos/test1.mp4 --title "Test Upload" --description "Auto upload test" --tags "test,auto" --privacy private --token token.json`
+
+## Security
+Never commit `client_secrets.json` or `token.json` to a public repo. Use GitHub Secrets instead.
+
+---
+```
+
+---
+
+## create_token.py
+
+```python
+# create_token.py
+from google_auth_oauthlib.flow import InstalledAppFlow
+
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+CLIENT_SECRETS = "client_secrets.json"  # place this file in the same folder
+TOKEN_FILE = "token.json"
+
+if __name__ == '__main__':
+    flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRETS, SCOPES)
+    creds = flow.run_local_server(port=0)
+    with open(TOKEN_FILE, 'w') as f:
+        f.write(creds.to_json())
+    print('Saved token.json. Keep it secret.')
+```
+
+---
+
+## upload_video.py
+
+```python
+# upload_video.py
+import os
+import time
+import argparse
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+from googleapiclient.errors import HttpError
+
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+
+def load_credentials(token_path="token.json"):
+    if not os.path.exists(token_path):
+        raise FileNotFoundError(f"{token_path} not found. Run create_token.py first.")
+    creds = Credentials.from_authorized_user_file(token_path, SCOPES)
+    return creds
+
+def upload_single_video(video_file_path, title, description, tags=None, category_id="22", privacy_status="private", token_path="token.json"):
+    creds = load_credentials(token_path)
+    youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+    body = {
+        "snippet": {
+            "title": title,
+            "description": description,
+            "tags": tags or [],
+            "categoryId": category_id
+        },
+        "status": {
+            "privacyStatus": privacy_status
+        }
+    }
+
+    media = MediaFileUpload(video_file_path, chunksize=-1, resumable=True, mimetype="video/*")
+
+    request = youtube.videos().insert(
+        part="snippet,status",
+        body=body,
+        media_body=media
+    )
+
+    response = None
+    retry = 0
+    while response is None:
+        try:
+            print(f"Uploading {video_file_path} ... (attempt {retry+1})")
+            status, response = request.next_chunk()
+            if response is not None:
+                print("Upload Complete.")
+                return response.get("id")
+        except HttpError as e:
+            retry += 1
+            if retry > 5:
+                print("Failed after retries:", e)
+                raise
+            sleep_seconds = (2 ** retry)
+            print(f"Upload error: {e}. Retrying in {sleep_seconds}s...")
+            time.sleep(sleep_seconds)
+    return None
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--video", required=True, help="Path to video file (.mp4)")
+    parser.add_argument("--title", required=True)
+    parser.add_argument("--description", default="")
+    parser.add_argument("--tags", default="")
+    parser.add_argument("--privacy", default="private")
+    parser.add_argument("--token", default="token.json")
+    args = parser.parse_args()
+
+    tags = [t.strip() for t in args.tags.split(",")] if args.tags else []
+    vid_id = upload_single_video(args.video, args.title, args.description, tags, privacy_status=args.privacy, token_path=args.token)
+    print("Uploaded video id:", vid_id)
+```
+
+---
+
+## make_video.py (ffmpeg-based assembler)
+
+```python
+# make_video.py
+# Assembles a video from numbered images and a voice-over mp3 using ffmpeg.
+# Requires ffmpeg installed on the runner.
+
+import argparse
+import os
+import subprocess
+
+def build_video(image_pattern, audio_file, out_file, fps=25, image_duration=3):
+    # This approach creates a silent video from images then merges with audio
+    # image_pattern example: 'scene%01d.png' or 'scene%02d.png' depending on filenames
+
+    # create a temporary video from images
+    tmp_video = out_file + '.tmp.mp4'
+    ffmpeg_cmd = [
+        'ffmpeg', '-y', '-framerate', str(1/image_duration), '-i', image_pattern,
+        '-c:v', 'libx264', '-r', str(fps), '-pix_fmt', 'yuv420p', tmp_video
+    ]
+    print('Running:', ' '.join(ffmpeg_cmd))
+    subprocess.check_call(ffmpeg_cmd)
+
+    # merge audio and the tmp video (audio trimmed or looped depending on length)
+    final_cmd = [
+        'ffmpeg', '-y', '-i', tmp_video, '-i', audio_file, '-c:v', 'copy', '-c:a', 'aac', '-shortest', out_file
+    ]
+    print('Running:', ' '.join(final_cmd))
+    subprocess.check_call(final_cmd)
+
+    os.remove(tmp_video)
+    print('Created', out_file)
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--images', required=True, help='FFmpeg image input pattern, e.g. "work/inputs/scene%01d.png"')
+    parser.add_argument('--audio', required=True, help='Path to voice mp3')
+    parser.add_argument('--out', required=True, help='Output mp4 path')
+    parser.add_argument('--fps', type=int, default=25)
+    parser.add_argument('--image-duration', type=float, default=3.0, help='Seconds per image')
+    args = parser.parse_args()
+    build_video(args.images, args.audio, args.out, fps=args.fps, image_duration=args.image_duration)
+```
+
+---
+
+## generate_metadata.py
+
+```python
+# generate_metadata.py
+# Simple metadata generator — adapt the templates as needed.
+import sys
+import json
+
+def make_metadata(title, summary, moral, tags=None):
+    description = f"{summary}\n\nMoral: {moral}\n\n#hindistory #kidsstory #3danimation"
+    return {
+        'title': title,
+        'description': description,
+        'tags': tags or ['hindistory','kidsstory','3danimation']
+    }
+
+if __name__ == '__main__':
+    # Example usage: python generate_metadata.py "Story Title" "short summary" "moral"
+    if len(sys.argv) < 4:
+        print('Usage: generate_metadata.py "Title" "Summary" "Moral"')
+        sys.exit(1)
+    m = make_metadata(sys.argv[1], sys.argv[2], sys.argv[3])
+    print(json.dumps(m, ensure_ascii=False, indent=2))
+```
+
+---
+
+## requirements.txt
+
+```
+google-api-python-client
+google-auth
+google-auth-oauthlib
+google-auth-httplib2
+```
+
+---
+
+## .gitignore
+
+```
+__pycache__/
+*.pyc
+client_secrets.json
+token.json
+work/videos/
+```
+
+---
+
+## .github/workflows/upload-schedule.yml
+
+```yaml
+name: Scheduled YouTube Uploads
+
+on:
+  schedule:
+    # run twice daily (UTC). Adjust cron to your preferred schedule.
+    - cron: '0 2 * * *'
+    - cron: '0 14 * * *'
+  workflow_dispatch: {}
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Write client_secrets.json
+        run: echo "${{ secrets.CLIENT_SECRETS_JSON }}" > client_secrets.json
+
+      - name: Write token.json
+        run: echo "${{ secrets.TOKEN_JSON }}" > token.json
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Prepare videos directory
+        run: |
+          mkdir -p videos
+          ls -la videos || true
+
+      - name: (Optional) Generate videos inside workflow
+        run: |
+          # If you have generation scripts, run them here to create mp4s in videos/
+          echo 'Put your generation steps here (TTS, image gen, assembly)'
+
+      - name: Upload two videos
+        run: |
+          python - <<'PY'
+import glob, os, sys
+from upload_video import upload_single_video
+videos = sorted(glob.glob('videos/*.mp4'))
+if not videos:
+    print('No videos found in videos/ - nothing to upload')
+    sys.exit(0)
+# Upload first two files (or rotate as desired)
+to_upload = videos[:2]
+for v in to_upload:
+    title = os.path.splitext(os.path.basename(v))[0]
+    desc = 'Auto-uploaded by GitHub Actions workflow.'
+    vid_id = upload_single_video(v, title, desc, tags=['auto','youtubeapi'], privacy_status='private', token_path='token.json')
+    print('Uploaded', v, '->', vid_id)
+PY
+```
+
+---
+
+## How to customize
+
+* Modify the image prompts and TTS provider in your generation pipeline.
+* Replace the `make_video.py` logic with your preferred editor pipeline if you require animated motion or different transitions.
+* Change privacy status in the action to `public` or `unlisted` when you're ready.
+
+---
+
+## Final notes
+
+* You must run `create_token.py` locally once to generate `token.json`. This creates the OAuth consent for your Google account.
+* Keep `client_secrets.json` and `token.json` safe and only store them as encrypted GitHub Secrets.
+
+Good luck! If you want, I can also generate a downloadable zip of all files or push this structure to a GitHub repo for you (you will still need to provide/authorize the OAuth consent locally).```
